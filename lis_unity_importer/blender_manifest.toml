@@ -1,0 +1,14 @@
+schema_version = "1.0.0"
+
+id = "lis_unity_importer"
+version = "1.1.1"
+name = "LiS: Before the Storm Remastered - Unity .bytes Importer"
+tagline = "Import Unity asset bundles with meshes, rigs, materials and textures"
+maintainer = "Claude"
+type = "add-on"
+blender_version_min = "4.2.0"
+license = ["SPDX:GPL-3.0-or-later"]
+tags = ["Import-Export"]
+
+[permissions]
+files = "Read Unity bundles and write decoded textures to disk"
