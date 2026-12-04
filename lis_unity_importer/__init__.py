@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Life is Strange: Before the Storm Remastered - Unity .bytes Importer",
     "author": "Claude",
-    "version": (1, 1, 1),
+    "version": (1, 2, 0),
     "blender": (3, 6, 0),
     "location": "File > Import > Unity AssetBundle - LiS:BtS Remastered (.bytes)",
     "description": "Import Unity asset bundles (.bytes) from Life is Strange: Before the Storm "

@@ -174,6 +174,78 @@ class Nodes:
 # Main builder
 # --------------------------------------------------------------------------
 
+STATE_LABELS = {
+    "E3_S02A_CHLOEGOTDRESSED": "Blue hair (E3 - Chloe got dressed)",
+    "CHLOE_BRUISE": "Black eye (bruise)",
+    "CHLOE_GREASE": "Greasy hands / body",
+    "CHLOE_PAINTHAND": "Paint on hands",
+    "E2_S06_BraceletChloe": "Wears Rachel's bracelet (E2)",
+    "E3_s07_givebracelet": "Gave the bracelet back (E3)",
+}
+
+
+def _float_prop(obj, key, default, label):
+    if key not in obj.keys():
+        obj[key] = float(default)
+    try:
+        ui = obj.id_properties_ui(key)
+        ui.update(min=0.0, max=1.0, soft_min=0.0, soft_max=1.0, description=label)
+    except Exception:
+        pass
+
+
+def _drive(owner, path, target_obj, prop, expr, index=-1):
+    fc = owner.driver_add(path, index) if index >= 0 else owner.driver_add(path)
+    drv = fc.driver
+    drv.type = "SCRIPTED"
+    for v in list(drv.variables):
+        drv.variables.remove(v)
+    var = drv.variables.new()
+    var.name = "var"
+    var.type = "SINGLE_PROP"
+    var.targets[0].id_type = "OBJECT"
+    var.targets[0].id = target_obj
+    var.targets[0].data_path = '["%s"]' % prop
+    drv.expression = expr
+    return fc
+
+
+def apply_game_states(obj):
+    """Apply CharMaterialSwap / MeshSwap rules for the enabled game states (game order: later wins)."""
+    import json
+    try:
+        logic = json.loads(obj.get("lis_logic", "{}"))
+    except Exception:
+        return
+    on = {it.name for it in getattr(obj, "lis_states", []) if it.enabled}
+    # materials: start from defaults, then apply swaps in order
+    slots = {}
+    for sw in logic.get("material_swaps", []):
+        slots.setdefault((sw["object"], sw["slot"]), sw["default"])
+    for sw in logic.get("material_swaps", []):
+        if any(v in on for v in sw["vars"]):
+            slots[(sw["object"], sw["slot"])] = sw["material"]
+    for (on_, idx), mname in slots.items():
+        ob = bpy.data.objects.get(on_)
+        m = bpy.data.materials.get(mname) if mname else None
+        if ob is not None and idx < len(ob.data.materials):
+            ob.data.materials[idx] = m
+    vis = dict(logic.get("mesh_defaults", {}))
+    for ms in logic.get("mesh_swaps", []):
+        if ms["state"] in on:
+            for n in ms["objects"]:
+                vis[n] = ms["show"]
+    for n, show in vis.items():
+        ob = bpy.data.objects.get(n)
+        if ob is not None:
+            ob.hide_render = not show
+            ob.hide_viewport = not show
+            try:
+                ob.hide_set(not show)
+            except Exception:
+                pass
+
+
 class _WorldNodes(Nodes):
     def __init__(self, nt):
         self.nt = nt
@@ -208,6 +280,9 @@ class Options:
     backface_culling = True
     fx_volumes = "HIDDEN"
     import_sky = True
+    character_logic = True
+    reset_prefab_roots = True
+    eye_target = True
 
 
 class Builder:
@@ -230,6 +305,8 @@ class Builder:
         self.decoded_cache = {}
         self.lod_skip = set()
         self.is_scene = False
+        self.obj_of_tr = {}
+        self._axes = {}
 
     def warn(self, msg):
         self.stats["warnings"] += 1
@@ -274,6 +351,15 @@ class Builder:
         # world matrices (Unity space)
         self.local = {k: trs(d["m_LocalPosition"], d["m_LocalRotation"], d["m_LocalScale"])
                       for k, (o, d) in self.tr.items()}
+        # Prefab roots of characters/props carry whatever transform the artist left on them
+        # (e.g. CH_M_Chloe_DU1 is saved turned ~95 deg); the game re-places them when spawned.
+        self.root_reset = {}
+        if self.o.reset_prefab_roots and not self.is_scene:
+            for k, (o, d) in self.tr.items():
+                p = self.env.resolve(o.file, d.get("m_Father"))
+                if p is None and not np.allclose(self.local[k], np.eye(4), atol=1e-5):
+                    self.root_reset[k] = d
+                    self.local[k] = np.eye(4)
         self.world = {}
         for k in self.tr:
             self._world(k)
@@ -312,11 +398,11 @@ class Builder:
 
     def build(self):
         t0 = time.time()
+        self.is_scene = self._detect_scene()
         self._index()
         self.collection = bpy.data.collections.new(self.source_name)
         bpy.context.scene.collection.children.link(self.collection)
         self.col = self.collection
-        self.is_scene = self._detect_scene()
         if self.o.lod0_only:
             self._collect_lods()
 
@@ -539,6 +625,213 @@ class Builder:
         bpy.context.scene.world = w
         self.stats["world"] = w.name
 
+    # ---------------- game character logic (MonoBehaviours) ----------------
+
+    def _script_name(self, o, d):
+        sc = self.env.resolve(o.file, d.get("m_Script"))
+        if sc is None:
+            return ""
+        try:
+            return sc.read().get("m_ClassName", "")
+        except Exception:
+            return ""
+
+    def _tk_of(self, sf, pptr):
+        """Transform key for a PPtr to a GameObject / Transform / Component."""
+        o = self.env.resolve(sf, pptr)
+        if o is None:
+            return None
+        if o.type_name in ("Transform", "RectTransform"):
+            return (o.file.name, o.path_id)
+        if o.type_name == "GameObject":
+            return self.tr_of_go.get((o.file.name, o.path_id))
+        try:
+            g = self.env.resolve(o.file, o.read().get("m_GameObject"))
+            return self.tr_of_go.get((g.file.name, g.path_id)) if g else None
+        except Exception:
+            return None
+
+    def _objs_under(self, tk):
+        out = []
+        stack = [tk]
+        while stack:
+            k = stack.pop()
+            out.extend(self.obj_of_tr.get(k, []))
+            stack.extend(self.children.get(k, []))
+        return out
+
+    def _character_logic(self, rk, arm_obj, bone_names):
+        """Rebuild LiS character scripts: CharMaterialSwap / MeshSwap (game-state variants),
+        CryController (tears/wet/redness), EyeAndHeadAnimator (blink + eye look-at)."""
+        monos = []
+        for o in self.env.objects():
+            if o.type_name != "MonoBehaviour":
+                continue
+            try:
+                d = o.read()
+            except Exception:
+                continue
+            tk = self._tk_of(o.file, d.get("m_GameObject"))
+            if tk is None or self.root_of(tk) != rk:
+                continue
+            monos.append((o, d, self._script_name(o, d)))
+        if not monos:
+            return
+        logic = {"material_swaps": [], "mesh_swaps": [], "states": [], "cry": False}
+        states = []
+
+        def add_state(v):
+            if v not in states:
+                states.append(v)
+
+        for o, d, sn in monos:
+            if sn == "CharMaterialSwap":
+                tk = self._tk_of(o.file, d.get("m_meshToChange"))
+                objs = [ob for ob in self.obj_of_tr.get(tk, []) if ob.type == "MESH"] if tk else []
+                for em in d.get("m_extraMaterials", []):
+                    mo = self.env.resolve(o.file, em.get("m_material"))
+                    if mo is None or not objs:
+                        continue
+                    mat = self.material(mo)
+                    mat.use_fake_user = True  # unassigned until a game state is enabled: keep it on save
+                    for ob in objs:
+                        idx = em.get("m_materialIdx", 0)
+                        if idx >= len(ob.data.materials):
+                            continue
+                        default = ob.data.materials[idx]
+                        if default is not None:
+                            default.use_fake_user = True
+                        logic["material_swaps"].append({
+                            "object": ob.name, "slot": idx, "vars": list(em.get("m_variables", [])),
+                            "material": mat.name, "default": default.name if default else ""})
+                    for v in em.get("m_variables", []):
+                        add_state(v)
+            elif sn == "MeshSwap":
+                for tp in d.get("m_togglePerameters", []):
+                    objs = []
+                    for g in tp.get("m_gameObjectList", []):
+                        gk = self._tk_of(o.file, g)
+                        if gk is not None:
+                            objs += [ob.name for ob in self._objs_under(gk)]
+                    if not objs:
+                        continue
+                    logic["mesh_swaps"].append({
+                        "state": tp.get("m_gameState", ""), "value": tp.get("m_gameStateValue", 1),
+                        "show": bool(tp.get("m_toggleValue", 1)), "objects": objs})
+                    add_state(tp.get("m_gameState", ""))
+            elif sn == "CryController":
+                logic["cry"] = True
+            elif sn == "EyeAndHeadAnimator" and arm_obj is not None:
+                self._eye_rig(o, d, arm_obj, bone_names)
+        # defaults for objects touched by mesh swaps
+        logic["mesh_defaults"] = {}
+        for ms in logic["mesh_swaps"]:
+            for n in ms["objects"]:
+                ob = bpy.data.objects.get(n)
+                if ob is not None:
+                    logic["mesh_defaults"][n] = not ob.hide_render
+        logic["states"] = states
+        target = arm_obj
+        if target is None:
+            objs = self._objs_under(rk)
+            target = objs[0] if objs else None
+        if target is None:
+            return
+        import json
+        target["lis_logic"] = json.dumps(logic)
+        if hasattr(target, "lis_states"):
+            target.lis_states.clear()
+            for v in states:
+                it = target.lis_states.add()
+                it.name = v
+                it.label = STATE_LABELS.get(v, v)
+        # crying sliders driving every cry-capable material of this character
+        cry_mats = set()
+        for ob in self._objs_under(rk):
+            if ob.type == "MESH":
+                for m in ob.data.materials:
+                    if m is not None and m.get("lis_cry"):
+                        cry_mats.add(m)
+        for sw in logic["material_swaps"]:
+            m = bpy.data.materials.get(sw["material"])
+            if m is not None and m.get("lis_cry"):
+                cry_mats.add(m)
+        if cry_mats:
+            for key, lab in (("lis_tears", "Tears"), ("lis_wet", "Wet"), ("lis_redness", "Redness")):
+                _float_prop(target, key, 0.0, lab)
+            for m in cry_mats:
+                for nname, prop in (("lis_cry_tears", "lis_tears"), ("lis_cry_wet", "lis_wet"),
+                                    ("lis_cry_red", "lis_redness"), ("lis_cry_redeye", "lis_redness")):
+                    node = m.node_tree.nodes.get(nname)
+                    if node is not None:
+                        _drive(node.outputs[0], "default_value", target, prop, "var")
+        self.stats["characters_with_logic"] = self.stats.get("characters_with_logic", 0) + 1
+
+    def _eye_rig(self, o, d, arm, bone_names):
+        cd = d.get("controlData") or {}
+        pb = arm.pose.bones
+        # --- blink: eyelid bones from default to calibrated closed rotation
+        lids = []
+        for bkey, lkey in (("upperEyeLidLeft", "upperLeftLimiter"), ("upperEyeLidRight", "upperRightLimiter"),
+                           ("lowerEyeLidLeft", "lowerLeftLimiter"), ("lowerEyeLidRight", "lowerRightLimiter")):
+            tk = self._tk_of(o.file, cd.get(bkey))
+            lim = cd.get(lkey) or {}
+            bn = bone_names.get(tk) if tk else None
+            if not bn or bn not in pb or not lim.get("closedQ") or not lim.get("defaultQ"):
+                continue
+            qd, qc = lim["defaultQ"], lim["closedQ"]
+            if abs(qc.get("w", 0)) < 1e-6 and abs(qc.get("x", 0)) < 1e-6:
+                continue
+            rd = trs({"x": 0, "y": 0, "z": 0}, qd, {"x": 1, "y": 1, "z": 1})[:3, :3]
+            rc = trs({"x": 0, "y": 0, "z": 0}, qc, {"x": 1, "y": 1, "z": 1})[:3, :3]
+            A = _axis_correction(self._axes.get(tk, "Y"))
+            basis = A.T @ (C3 @ (rd.T @ rc) @ C3.T) @ A
+            q = mathutils.Matrix([list(r) for r in basis]).to_quaternion()
+            lids.append((bn, q))
+        if lids:
+            _float_prop(arm, "lis_blink", 0.0, "Blink")
+            for bn, q in lids:
+                p = pb[bn]
+                p.rotation_mode = "QUATERNION"
+                for i, comp in enumerate((q.w, q.x, q.y, q.z)):
+                    base = 1.0 if i == 0 else 0.0
+                    _drive(p, "rotation_quaternion", arm, "lis_blink", "%r + (%r) * var" % (base, comp - base), index=i)
+        # --- eye look-at target
+        eyes = []
+        for key in ("leftEye", "rightEye"):
+            tk = self._tk_of(o.file, cd.get(key))
+            bn = bone_names.get(tk) if tk else None
+            if bn and bn in pb:
+                eyes.append(bn)
+        if eyes and self.o.eye_target:
+            bpy.context.view_layer.update()
+            heads = [arm.matrix_world @ arm.data.bones[b].head_local for b in eyes]
+            c = sum(heads, mathutils.Vector()) / len(heads)
+            fwd = (arm.matrix_world.to_3x3() @ mathutils.Vector((0, -1, 0))).normalized()
+            tgt = bpy.data.objects.new(arm.name + "_LookTarget", None)
+            tgt.empty_display_type = "SPHERE"
+            tgt.empty_display_size = 0.03 * self.o.scale
+            self.col.objects.link(tgt)
+            tgt.location = c + fwd * 1.5 * self.o.scale
+            tgt.parent = arm
+            tgt.matrix_parent_inverse = arm.matrix_world.inverted()
+            _float_prop(arm, "lis_eye_target", 1.0, "Eyes follow target")
+            arm["lis_look_target"] = tgt.name
+            for bn in eyes:
+                bone = arm.data.bones[bn]
+                m = (arm.matrix_world.to_3x3() @ bone.matrix_local.to_3x3())
+                best, ax = -2.0, "TRACK_Y"
+                for i, n in enumerate("XYZ"):
+                    dv = m.col[i].normalized().dot(fwd)
+                    for sgn, name in ((1, "TRACK_" + n), (-1, "TRACK_NEGATIVE_" + n)):
+                        if sgn * dv > best:
+                            best, ax = sgn * dv, name
+                con = pb[bn].constraints.new("DAMPED_TRACK")
+                con.name = "LiS Look At"
+                con.target = tgt
+                con.track_axis = ax
+                _drive(con, "influence", arm, "lis_eye_target", "var")
+
     def _make_lights(self):
         made = 0
         for o in self.env.objects():
@@ -665,6 +958,11 @@ class Builder:
             container.matrix_world = to_mu(self._b(root_world))
         if container is not None:
             container["unity_source"] = self.source_name
+            if rk in self.root_reset:
+                rd = self.root_reset[rk]
+                container["unity_root_position"] = [rd["m_LocalPosition"][c] for c in "xyz"]
+                container["unity_root_rotation"] = [rd["m_LocalRotation"][c] for c in "xyzw"]
+                container["unity_root_scale"] = [rd["m_LocalScale"][c] for c in "xyz"]
 
         if not self.o.import_meshes:
             return
@@ -672,6 +970,13 @@ class Builder:
             self._make_skinned(r, d, tk, smr_bones[i], rest, bone_names, arm_obj, container, rk)
         for r, d, tk in static:
             self._make_static(r, d, tk, arm_obj, container, rk, bone_names)
+        if self.o.character_logic and not self.is_scene:
+            try:
+                self._character_logic(rk, arm_obj, bone_names)
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                self.warn("character logic (%s): %s" % (self.tname(rk), e))
 
     def _b(self, m):
         """Unity world matrix -> Blender matrix with scale option."""
@@ -742,6 +1047,7 @@ class Builder:
             frames[k] = (r, mb[:3, 3].copy())
 
         axes = self._choose_axes(bone_set, frames)
+        self._axes.update(axes)
 
         view_layer = bpy.context.view_layer
         view_layer.objects.active = obj
@@ -963,7 +1269,8 @@ class Builder:
             self.col.objects.link(obj)
         self.root_objects.append(obj)
         self._place(obj, mw, arm_obj, container, rk, bone_names)
-        self._finish_obj(obj, tk, r)
+        if not self._finish_obj(obj, tk, r):
+            return
         if not d.get("m_Enabled", True):
             obj.hide_render = True
             try:
@@ -1023,18 +1330,23 @@ class Builder:
         return None
 
     def _finish_obj(self, obj, tk, r):
+        """Returns False when the object was dropped (inactive and import_inactive is off)."""
         obj["unity_path_id"] = str(r.path_id)
         obj["unity_file"] = r.file.name
         if not self.go_active(tk):
             if not self.o.import_inactive:
+                if obj in self.root_objects:
+                    self.root_objects.remove(obj)
                 bpy.data.objects.remove(obj)
-                return
+                return False
             try:
                 obj.hide_set(True)
             except Exception:
                 obj.hide_viewport = True
             obj.hide_render = True
             obj["unity_inactive"] = True
+        self.obj_of_tr.setdefault(tk, []).append(obj)
+        return True
 
     def _place(self, obj, mw, arm_obj, container, rk, bone_names):
         mb = self._b(mw)
@@ -1758,6 +2070,10 @@ class MaterialBuilder:
             self.build_standard()
             if "water" in sh:
                 _inp(self.bsdf, "Roughness").default_value = 0.05
+        try:
+            self.add_cry_layer()
+        except Exception as e:
+            self.b.warn("cry layer on %s: %s" % (self.mat.name, e))
         self.leftovers()
         self.blend_mode()
         if self.cull == 2 and self.b.o.backface_culling:
@@ -1907,6 +2223,82 @@ class MaterialBuilder:
         if spec is not None:
             spec.default_value = 0.45
 
+    def add_cry_layer(self):
+        """Crying layer of Siren/SH_SirenSkinCry (_CryMap R=tears G=wet B=channel A=redness) and
+        Custom/LISCharacterCrying (_TearsMap, r=tear g=wet b=redness).  Strengths live in value
+        nodes named lis_cry_tears / lis_cry_wet / lis_cry_red, driven by the character's sliders."""
+        if "_CryMap" in self.tex:
+            mslot, nslot, sv = "_CryMap", "_CryNormalMap", self.color("_CryStrength", (0, 0, 0, 0))
+            red_col = self.color("_RedSkinColor", (0.73, 0.3, 0.39, 1))
+        elif "_TearsMap" in self.tex:
+            mslot, nslot, sv = "_TearsMap", "_TearsMap_N", self.color("_TearsStrength", (0, 0, 0, 0))
+            red_col = (0.73, 0.3, 0.39, 1)
+        else:
+            return
+        N = self.N
+        base_in = _inp(self.bsdf, "Base Color")
+        rough_in = _inp(self.bsdf, "Roughness")
+        nrm_in = _inp(self.bsdf, "Normal")
+        if base_in is None or rough_in is None:
+            return
+        x0, y0 = -2400, -1600
+        frame = N.new("NodeFrame", x0, y0)
+        frame.label = "Crying (CryController: tears / wet / redness)"
+        mask = self.tex_node(mslot, x0, y0)
+        if mask is None:
+            return
+        mask.parent = frame
+        vals = {}
+        for i, (key, lab) in enumerate((("tears", "Tears"), ("wet", "Wet"), ("red", "Redness"))):
+            v = N.new("ShaderNodeValue", x0 + 300, y0 - 120 * i - 300, lab)
+            v.name = "lis_cry_" + key
+            v.outputs[0].default_value = float(sv[i])
+            v.parent = frame
+            vals[key] = v.outputs[0]
+        r, g, b_ = N.separate(x0 + 300, y0, mask.outputs[0])
+        a = mask.outputs[1]
+        if mslot == "_TearsMap":
+            red_mask = b_
+        else:
+            red_mask = a
+        tears = N.math(x0 + 500, y0, "MULTIPLY", r, vals["tears"], "tear amount")
+        wet = N.math(x0 + 500, y0 - 150, "MULTIPLY", g, vals["wet"], "wet amount")
+        red = N.math(x0 + 500, y0 - 300, "MULTIPLY", red_mask, vals["red"], "red amount")
+        gloss = N.math(x0 + 700, y0 - 75, "MAXIMUM", tears, wet, "wet/tear gloss")
+        # redness: tint base colour
+        if base_in.is_linked:
+            src = base_in.links[0].from_socket
+            mx, ia, ib, o = N.mix(x0 + 900, y0 + 200, "MULTIPLY", 0.0, src, tuple(red_col[:3]) + (1,), "red skin")
+            N.link(red, mx.inputs[0])
+            N.link(o, base_in)
+        # wet: very low roughness
+        if rough_in.is_linked:
+            rsrc = rough_in.links[0].from_socket
+        else:
+            rv = N.new("ShaderNodeValue", x0 + 700, y0 - 450, "roughness")
+            rv.outputs[0].default_value = rough_in.default_value
+            rsrc = rv.outputs[0]
+        rm = N.new("ShaderNodeMix", x0 + 900, y0 - 100, "wet roughness")
+        rm.data_type = "FLOAT"
+        N.link(gloss, rm.inputs[0])
+        N.link(rsrc, rm.inputs[2])
+        rm.inputs[3].default_value = 0.05
+        N.link(rm.outputs[0], rough_in)
+        # tear normals
+        cn = self.tex_node(nslot, x0, y0 - 350)
+        if cn is not None and nrm_in is not None and nrm_in.is_linked:
+            cn.parent = frame
+            nmap = nrm_in.links[0].from_node
+            if nmap.bl_idname == "ShaderNodeNormalMap" and nmap.inputs[1].is_linked:
+                base_n = nmap.inputs[1].links[0].from_socket
+                nm, _, _, o = N.mix(x0 + 900, y0 - 350, "MIX", 0.0, base_n, cn.outputs[0], "tear normals")
+                N.link(tears, nm.inputs[0])
+                N.link(o, nmap.inputs[1])
+        for n in N.nodes:
+            if n.location.y <= y0 + 300 and n.location.x < x0 + 1100 and n.location.x >= x0 and n != frame and n.parent is None:
+                n.parent = frame
+        self.mat["lis_cry"] = 1
+
     def build_hair(self):
         N = self.N
         rgb, alpha, main = self.base_color()
@@ -1964,8 +2356,10 @@ class MaterialBuilder:
         N = self.N
         f = self.flt
         iris_s = f("_IrisScale", 1.0) or 1.0
-        # _IrisScale enlarges the whole iris (texture and cut-off circle), not just the texture.
-        iris_r = f("_IrisRadius", 0.18) * iris_s
+        # _IrisScale scales the iris UVs: values > 1 make the whole iris (texture and cut-off
+        # circle) smaller - Rachel uses 1.18, Chloe 1.0.  Checked against in-game close-ups.
+        r_tex = r_mask = f("_IrisRadius", 0.18) / iris_s
+        iris_r = r_mask
         uv = N.new("ShaderNodeUVMap", -1500, 500)
         uv.uv_map = "UV0"
         # centered = uv - 0.5
@@ -1976,7 +2370,7 @@ class MaterialBuilder:
         # iris uv = centered / (2 * radius * scale) + 0.5
         scl = N.new("ShaderNodeVectorMath", -1100, 600)
         scl.operation = "MULTIPLY_ADD"
-        k = 1.0 / (2.0 * iris_r)
+        k = 1.0 / (2.0 * r_tex)
         scl.inputs[1].default_value = (k, k, 1.0)
         scl.inputs[2].default_value = (0.5, 0.5, 0.0)
         N.link(sub.outputs[0], scl.inputs[0])
@@ -2002,7 +2396,7 @@ class MaterialBuilder:
         iris_col = iris.outputs[0] if iris is not None else None
         if iris_col is not None:
             # limbus: darken towards the iris edge (_LimbusFalloff), then _IrisBrightness
-            rn = N.math(-700, 900, "DIVIDE", length.outputs["Value"], iris_r, "r / iris radius")
+            rn = N.math(-700, 900, "DIVIDE", length.outputs["Value"], r_tex, "r / iris radius")
             rn = N.math(-550, 900, "MINIMUM", rn, 1.0)
             lp_ = N.math(-400, 900, "POWER", rn, max(1.0, f("_LimbusFalloff", 4.0) * 1.5), "_LimbusFalloff")
             dark = N.math(-250, 900, "MULTIPLY_ADD", lp_, -0.85 * min(1.0, f("_LimbusScale", 2.0) / 2.0))
@@ -2017,6 +2411,21 @@ class MaterialBuilder:
         if sclera_out is not None:
             _, _, _, sclera_out = N.mix(-400, 250, "MULTIPLY", 1.0, sclera_out,
                                         tuple(c * sb for c in scol[:3]) + (1,), "_ScleraColor x _ScleraBrightness")
+        if sclera_out is not None:
+            # red eyes (CryController red-eye / _EyeRednessWeight): tint the sclera from the rim inward
+            rv = N.new("ShaderNodeValue", -700, -150, "Red eyes")
+            rv.name = "lis_cry_redeye"
+            rv.outputs[0].default_value = f("_EyeRednessWeight", 0.0)
+            rr = N.new("ShaderNodeMapRange", -500, -150, "redness mask (_EyeRednessRadius)")
+            rr.inputs["From Min"].default_value = f("_EyeRednessRadius", 0.31)
+            rr.inputs["From Max"].default_value = f("_EyeRednessRadius", 0.31) + max(0.02, 0.6 * f("_EyeRednessHardness", 0.06) + 0.1)
+            N.link(length.outputs["Value"], rr.inputs["Value"])
+            ramt = N.math(-300, -150, "MULTIPLY", rr.outputs[0], rv.outputs[0], "red eye amount")
+            rc = self.color("_EyeRednessColor", (0.46, 0.21, 0.0, 1))
+            rmx, _, _, sclera_out = N.mix(-250, 250, "MULTIPLY", 0.0, sclera_out,
+                                          (0.6 + rc[0], 0.35 + rc[1], 0.35 + rc[2], 1), "red eyes")
+            N.link(ramt, rmx.inputs[0])
+            self.mat["lis_cry"] = 1
         mix, ia, ib, o = N.mix(-150, 450, "MIX", 1.0, sclera_out, iris_col, "iris / sclera")
         N.link(mr.outputs[0], mix.inputs[0])
         N.link(o, _inp(self.bsdf, "Base Color"))

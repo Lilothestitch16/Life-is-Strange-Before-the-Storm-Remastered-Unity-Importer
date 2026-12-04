@@ -39,9 +39,27 @@ Select a level and its content bundle together to import both into one scene.
 | Weights | Up to 4 influences per vertex (variable 1/2/4 supported), one vertex group per bone. |
 | Skeleton | An armature built from the Transform hierarchy, with rest poses taken from the mesh bind poses. A mesh whose bind pose disagrees with the shared rest pose is re-bound exactly. Sockets and helper transforms (BatSocket, ShoulderCam…) become bones. |
 | Blend shapes | Shape keys, including multi-frame channels, with the default weights from the renderer. |
-| Materials | Principled BSDF networks rebuilt for the game's shaders: `Custom/LISStandardSpec`, `Custom/LISCharacterDeferred`, `Siren/SH_SirenSkin` (+Cry/Simple), `SH_SirenHair`, `SH_SirenEye` (iris projected onto the sclera using `_IrisRadius`/`_IrisScale`, iris size from `_IrisScale`, limbus darkening from `_LimbusFalloff`/`_LimbusScale`, `_IrisBrightness`/`_ScleraBrightness`, pupil size from `_PupilScale` — editable value node in the eye material), `Sprites/Default`, and Unity Standard as a fallback. Handles alpha-test (`_Cutoff`), blended/premultiplied transparency, tiling/offset and colour tints. Every original float, colour, texture slot, keyword and tag is stored as a custom property on the material. Maps without a Blender equivalent (wrinkle maps, cry maps, strand maps…) are added in an "Unconnected Unity maps" frame. |
+| Materials | Principled BSDF networks rebuilt for the game's shaders: `Custom/LISStandardSpec`, `Custom/LISCharacterDeferred`, `Siren/SH_SirenSkin` (+Cry/Simple), `SH_SirenHair`, `SH_SirenEye` (iris projected onto the sclera using `_IrisRadius`/`_IrisScale`, iris size from `_IrisRadius` ÷ `_IrisScale`, limbus darkening from `_LimbusFalloff`/`_LimbusScale`, `_IrisBrightness`/`_ScleraBrightness`, pupil size from `_PupilScale` — editable value node in the eye material), `Sprites/Default`, and Unity Standard as a fallback. Handles alpha-test (`_Cutoff`), blended/premultiplied transparency, tiling/offset and colour tints. Every original float, colour, texture slot, keyword and tag is stored as a custom property on the material. Maps without a Blender equivalent (wrinkle maps, cry maps, strand maps…) are added in an "Unconnected Unity maps" frame. |
 | Shaders | A text block `<bundle>_shaders.txt` lists every shader with its declared properties, types, descriptions and defaults, plus each material's shader and keywords. |
 | Textures | DXT1/3/5, BC4, BC5, BC6H (HDR → `.hdr`), BC7, RGB(A)24/32, ARGB/BGRA, RGB565, 4444, R8/R16/RG16, Alpha8, half/float formats and RGB9e5. Images are written as PNG/HDR to `<bundle>_textures` next to the file (or the folder you choose) and reused on re-import. Unity's DXT5nm/BC5 packed normal maps are converted to ordinary RGB normal maps. |
+
+### Character logic (LiS sidebar panel)
+
+The game's character scripts (MonoBehaviours) are rebuilt for every character that has them. All 18 Chloe outfit bundles (`ch_m_chloe_deluxe01…05`, `du1…du3c(_hat)`, `punk`) were checked. Select the character and open **3D View › Sidebar (N) › LiS**:
+
+* **Game States** come from `CharMaterialSwap` and `MeshSwap`, with the game's own variable names and evaluation order (later rules win):
+  * `E3_S02A_CHLOEGOTDRESSED`: blue hair streak
+  * `CHLOE_BRUISE`: black eye
+  * `CHLOE_GREASE` / `CHLOE_PAINTHAND`: greasy or paint-covered skin
+  * `E2_S06_BraceletChloe` / `E3_s07_givebracelet`: Rachel's bracelet on / given back
+
+  Alternate materials are imported and kept in the file (fake user) even while unused.
+* **Crying** (`CryController`): **Tears**, **Wet** and **Redness** sliders drive the cry shaders. `SH_SirenSkinCry` uses `_CryMap` R = tears, G = wet, A = redness, plus `_CryNormalMap` and `_RedSkinColor`. `LISCharacterCrying` uses `_TearsMap`/`_TearsMap_N`. Redness also tints the sclera (red eyes).
+* **Blink** (`EyeAndHeadAnimator`): rotates the four eyelid bones to the game's calibrated closed-eyelid rotations.
+* **Eye look-at**: a `<character>_LookTarget` empty that the eyeballs track (Damped Track). Use the **Follow Target** slider and **Select Look Target**.
+* **Reset Prefab Root**: some prefabs were saved with a leftover root rotation (`CH_M_Chloe_DU1` is turned about 95°). It is ignored by default, since the game re-places characters when it spawns them. The original values are stored on the armature.
+
+All sliders are plain custom properties with simple drivers, so they work without "Auto Run Python Scripts" and can be keyframed.
 
 ### Levels in detail
 

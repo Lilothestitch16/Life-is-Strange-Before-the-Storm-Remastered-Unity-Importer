@@ -60,6 +60,13 @@ class IMPORT_OT_lis_unity_bytes(bpy.types.Operator, ImportHelper):
         description="Levels contain fake volumetric meshes (light shafts, glow spheres, fog capsules)")
     import_sky: BoolProperty(name="Sky / World (levels)", default=True,
                              description="Build the Blender World from the level's skybox and ambient settings")
+    character_logic: BoolProperty(name="Character Logic (game states, crying, blink)", default=True,
+                                  description="Rebuild the game's character scripts: outfit/material variants, "
+                                              "bracelet toggles, crying sliders, eyelid blink and eye look-at")
+    eye_target: BoolProperty(name="Eye Look-At Target", default=True)
+    reset_prefab_roots: BoolProperty(name="Reset Prefab Root", default=True,
+                                     description="Characters/props: ignore the transform saved on the prefab root "
+                                                 "(the game re-places them), so they stand at the origin facing forward")
     lod0_only: BoolProperty(name="Highest LOD Only", default=True,
                             description="Skip the lower-detail copies listed in LOD Groups")
     import_lights: BoolProperty(name="Lights & Cameras (levels)", default=True)
@@ -77,6 +84,9 @@ class IMPORT_OT_lis_unity_bytes(bpy.types.Operator, ImportHelper):
             c.prop(self, p)
         b = l.box()
         b.label(text="Geometry / Skeleton", icon="ARMATURE_DATA")
+        b.prop(self, "character_logic")
+        b.prop(self, "eye_target")
+        b.prop(self, "reset_prefab_roots")
         b.prop(self, "weld_vertices")
         b.prop(self, "lod0_only")
         b.prop(self, "fx_volumes")
@@ -122,7 +132,7 @@ class IMPORT_OT_lis_unity_bytes(bpy.types.Operator, ImportHelper):
                   "import_blendshapes", "import_materials", "import_textures", "import_inactive",
                   "weld_vertices", "bone_axis", "scale", "ao_in_basecolor", "shader_text",
                   "texture_dir", "reuse_textures", "pack_images", "png_compression",
-                  "lod0_only", "import_lights", "light_scale", "arrange_prefabs", "backface_culling", "fx_volumes", "import_sky"):
+                  "lod0_only", "import_lights", "light_scale", "arrange_prefabs", "backface_culling", "fx_volumes", "import_sky", "character_logic", "eye_target", "reset_prefab_roots"):
             setattr(opts, k, getattr(self, k))
 
         name = os.path.basename(paths[0])
@@ -186,22 +196,105 @@ class IMPORT_OT_lis_unity_list(bpy.types.Operator, ImportHelper):
         return {"FINISHED"}
 
 
+# --------------------------------------------------------------------------
+# Character panel (game states / crying / blink / eyes)
+# --------------------------------------------------------------------------
+
+def _state_update(self, context):
+    blender_build.apply_game_states(self.id_data)
+
+
+class LIS_GameState(bpy.types.PropertyGroup):
+    name: StringProperty()
+    label: StringProperty()
+    enabled: BoolProperty(name="Enabled", default=False, update=_state_update)
+
+
+def _character(context):
+    ob = context.active_object
+    while ob is not None:
+        if "lis_logic" in ob.keys():
+            return ob
+        ob = ob.parent
+    return None
+
+
+class VIEW3D_PT_lis_character(bpy.types.Panel):
+    bl_label = "LiS Character"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "LiS"
+
+    @classmethod
+    def poll(cls, context):
+        return _character(context) is not None
+
+    def draw(self, context):
+        ch = _character(context)
+        l = self.layout
+        l.label(text=ch.name, icon="ARMATURE_DATA" if ch.type == "ARMATURE" else "OBJECT_DATA")
+        if len(ch.lis_states):
+            b = l.box()
+            b.label(text="Game States", icon="PRESET")
+            for it in ch.lis_states:
+                b.prop(it, "enabled", text=it.label or it.name)
+        if "lis_tears" in ch.keys():
+            b = l.box()
+            b.label(text="Crying", icon="MOD_FLUIDSIM")
+            for k, t in (("lis_tears", "Tears"), ("lis_wet", "Wet"), ("lis_redness", "Redness")):
+                b.prop(ch, '["%s"]' % k, text=t, slider=True)
+        if "lis_blink" in ch.keys() or "lis_eye_target" in ch.keys():
+            b = l.box()
+            b.label(text="Eyes", icon="HIDE_OFF")
+            if "lis_blink" in ch.keys():
+                b.prop(ch, '["lis_blink"]', text="Blink", slider=True)
+            if "lis_eye_target" in ch.keys():
+                b.prop(ch, '["lis_eye_target"]', text="Follow Target", slider=True)
+                op = b.operator(IMPORT_OT_lis_select_target.bl_idname, text="Select Look Target", icon="RESTRICT_SELECT_OFF")
+
+
+class IMPORT_OT_lis_select_target(bpy.types.Operator):
+    """Select the empty the character's eyes look at"""
+    bl_idname = "object.lis_select_look_target"
+    bl_label = "Select Look Target"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        ch = _character(context)
+        tgt = bpy.data.objects.get(ch.get("lis_look_target", "")) if ch else None
+        if tgt is None:
+            self.report({"WARNING"}, "No look target")
+            return {"CANCELLED"}
+        for o in context.selected_objects:
+            o.select_set(False)
+        tgt.hide_set(False)
+        tgt.select_set(True)
+        context.view_layer.objects.active = tgt
+        return {"FINISHED"}
+
+
 def menu_func_import(self, context):
     self.layout.operator(IMPORT_OT_lis_unity_bytes.bl_idname, text="Unity AssetBundle - LiS:BtS Remastered (.bytes)")
     self.layout.operator(IMPORT_OT_lis_unity_list.bl_idname, text="Unity AssetBundle - List Contents (.bytes)")
 
 
-classes = (IMPORT_OT_lis_unity_bytes, IMPORT_OT_lis_unity_list)
+classes = (LIS_GameState, IMPORT_OT_lis_unity_bytes, IMPORT_OT_lis_unity_list, VIEW3D_PT_lis_character,
+           IMPORT_OT_lis_select_target)
 
 
 def register():
     for c in classes:
         bpy.utils.register_class(c)
+    bpy.types.Object.lis_states = CollectionProperty(type=LIS_GameState)
     bpy.types.TOPBAR_MT_file_import.append(menu_func_import)
 
 
 def unregister():
     bpy.types.TOPBAR_MT_file_import.remove(menu_func_import)
+    try:
+        del bpy.types.Object.lis_states
+    except Exception:
+        pass
     for c in reversed(classes):
         bpy.utils.unregister_class(c)
 

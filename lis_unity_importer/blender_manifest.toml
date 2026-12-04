@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "lis_unity_importer"
-version = "1.1.1"
+version = "1.2.0"
 name = "LiS: Before the Storm Remastered - Unity .bytes Importer"
 tagline = "Import Unity asset bundles with meshes, rigs, materials and textures"
 maintainer = "Claude"
