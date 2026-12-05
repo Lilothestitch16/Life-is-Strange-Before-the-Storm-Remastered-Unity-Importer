@@ -2058,8 +2058,10 @@ class MaterialBuilder:
             self.build_unlit("additive" in sh or "glow" in sh or "shaft" in sh)
         elif "terrain" in sh and ("_MainTex1" in self.tex or "_MainTexR" in self.tex or "_MainTexG" in self.tex):
             self.build_terrain()
-        elif "eye" in sh and "_ScleraTex" in self.tex:
+        elif ("sireneye" in sh or ("eye" in sh and "_ScleraTex" in self.tex)) and "_IrisColorTex" not in self.tex:
             self.build_eye()
+        elif "liseyeshader" in sh or ("eye" in sh and "_IrisColorTex" in self.tex):
+            self.build_eye_dawn()
         elif "hair" in sh:
             self.build_hair()
         elif "skin" in sh or "_PropMap" in self.tex:
@@ -2351,14 +2353,97 @@ class MaterialBuilder:
             n.parent = frame
         return add.outputs[0]
 
+    def build_eye_dawn(self):
+        """Dawn/LISEyeShader (shared CH_Eye_*_Mat of background/'M'-tier characters):
+        _MainTex sclera, _IrisColorTex iris tile, _IrisTex mask (G = iris disc, B = pupil),
+        iris space = (uv - 0.5) * _irisSize, pupil space = (uv - 0.5) * _irisSize / _pupilSize."""
+        N = self.N
+        f = self.flt
+        isz = f("_irisSize", 1.88) or 1.88
+        psz = max(0.05, f("_pupilSize", 0.27))
+        # "Eye Iris Size": larger = bigger iris.  Calibrated so the iris tile's limbal ring
+        # (r ~0.28 in tile space) sits at r ~0.17 of the eyeball UVs for the common value 2.03.
+        r_iris = 0.17 * isz / 2.03
+        iscale = 0.28 / r_iris
+        # "Pupil Dilation": pupil radius as a fraction of the iris; mask B pupil edge is r ~0.16
+        r_pupil = r_iris * (0.22 + 0.4 * psz)
+        pscale = 0.16 / r_pupil
+        uv = N.new("ShaderNodeUVMap", -1700, 400)
+        uv.uv_map = "UV0"
+
+        def space(scale, y, label):
+            v = N.new("ShaderNodeVectorMath", -1450, y, label)
+            v.operation = "MULTIPLY_ADD"
+            v.inputs[1].default_value = (scale, scale, 1.0)
+            v.inputs[2].default_value = (0.5 - 0.5 * scale, 0.5 - 0.5 * scale, 0.0)
+            N.link(uv.outputs[0], v.inputs[0])
+            return v.outputs[0]
+
+        q_iris = space(iscale, 600, "iris space (_irisSize)")
+        q_pupil = space(pscale, 200, "pupil space (_pupilSize)")
+        mask_i = self.tex_node("_IrisTex", -1150, 700)
+        iris_col = self.tex_node("_IrisColorTex", -1150, 400)
+        sclera = self.tex_node("_MainTex", -1150, 1000)
+        base_in = _inp(self.bsdf, "Base Color")
+        if mask_i is None or iris_col is None:
+            if sclera is not None:
+                N.link(sclera.outputs[0], base_in)
+            return
+        for t in (mask_i, iris_col):
+            t.extension = "EXTEND"
+            N.link(q_iris, t.inputs[0])
+        mask_p = N.new("ShaderNodeTexImage", -1150, 100, "_IrisTex (pupil)")
+        mask_p.image = mask_i.image
+        mask_p.extension = "EXTEND"
+        N.link(q_pupil, mask_p.inputs[0])
+        if mask_i.image is not None:
+            _set_colorspace(mask_i.image, "data")  # packed mask, not a colour
+        _, g, _ = N.separate(-850, 700, mask_i.outputs[0])
+        # G is a soft iris disc (0.74 at centre); sharpen so the edge meets the tile's limbal ring
+        mr = N.new("ShaderNodeMapRange", -650, 700, "iris mask")
+        try:
+            mr.interpolation_type = "SMOOTHSTEP"
+        except Exception:
+            pass
+        mr.inputs["From Min"].default_value = 0.2
+        mr.inputs["From Max"].default_value = 0.42
+        N.link(g, mr.inputs["Value"])
+        iris = mr.outputs[0]
+        _, _, pb = N.separate(-850, 100, mask_p.outputs[0])
+        # limbal ring: darken the soft edge of the iris disc
+        ring = N.math(-650, 500, "MULTIPLY", iris, N.math(-800, 500, "SUBTRACT", 1.0, iris), "ring")
+        dark = N.math(-480, 500, "MULTIPLY_ADD", ring, -4.0 * 0.6 * min(1.0, f("_limbus", 0.5)))
+        dark.node.inputs[2].default_value = 1.0
+        shade = N.math(-320, 300, "MULTIPLY", dark, pb, "limbus x pupil")
+        mx, _, _, ic = N.mix(-250, 400, "MULTIPLY", 1.0, iris_col.outputs[0], None, "iris shading")
+        N.link(shade, mx.inputs[7] if mx.bl_idname == "ShaderNodeMix" else mx.inputs[2])
+        scl = sclera.outputs[0] if sclera is not None else (0.85, 0.82, 0.78, 1.0)
+        if sclera is not None:
+            _, _, _, scl = N.mix(-600, 1000, "MULTIPLY", 1.0, sclera.outputs[0], (1.45, 1.45, 1.45, 1.0), "sclera brightness")
+        m2, _, _, o = N.mix(-50, 600, "MIX", 1.0, scl, ic, "iris / sclera")
+        N.link(iris, m2.inputs[0])
+        N.link(o, base_in)
+        _inp(self.bsdf, "Roughness").default_value = 0.06
+        spec = _inp(self.bsdf, "Specular IOR Level", "Specular")
+        if spec is not None:
+            spec.default_value = 0.5
+        cb = self.tex_node("_CorneaBump", -700, -300)
+        if cb is not None:
+            nm = self.N.new("ShaderNodeNormalMap", 100, -300)
+            nm.inputs[0].default_value = 0.3
+            N.link(cb.outputs[0], nm.inputs[1])
+            N.link(nm.outputs[0], _inp(self.bsdf, "Normal"))
+
     def build_eye(self):
         """Approximation of SH_SirenEye: sclera texture with the iris projected in the middle."""
         N = self.N
         f = self.flt
         iris_s = f("_IrisScale", 1.0) or 1.0
-        # _IrisScale scales the iris UVs: values > 1 make the whole iris (texture and cut-off
-        # circle) smaller - Rachel uses 1.18, Chloe 1.0.  Checked against in-game close-ups.
-        r_tex = r_mask = f("_IrisRadius", 0.18) / iris_s
+        # _IrisRadius is the fixed iris/cornea region of the eyeball UVs.  _IrisScale only zooms the
+        # iris texture inside it (>1 = smaller texture, < 1 = magnified); the iris never grows past
+        # _IrisRadius.  Limbal darkening sits on the region edge.  Checked against in-game close-ups.
+        r_mask = f("_IrisRadius", 0.18)
+        r_tex = r_mask / iris_s
         iris_r = r_mask
         uv = N.new("ShaderNodeUVMap", -1500, 500)
         uv.uv_map = "UV0"
@@ -2396,7 +2481,7 @@ class MaterialBuilder:
         iris_col = iris.outputs[0] if iris is not None else None
         if iris_col is not None:
             # limbus: darken towards the iris edge (_LimbusFalloff), then _IrisBrightness
-            rn = N.math(-700, 900, "DIVIDE", length.outputs["Value"], r_tex, "r / iris radius")
+            rn = N.math(-700, 900, "DIVIDE", length.outputs["Value"], r_mask, "r / iris radius")
             rn = N.math(-550, 900, "MINIMUM", rn, 1.0)
             lp_ = N.math(-400, 900, "POWER", rn, max(1.0, f("_LimbusFalloff", 4.0) * 1.5), "_LimbusFalloff")
             dark = N.math(-250, 900, "MULTIPLY_ADD", lp_, -0.85 * min(1.0, f("_LimbusScale", 2.0) / 2.0))
@@ -2407,10 +2492,32 @@ class MaterialBuilder:
         sclera = self.tex_node("_ScleraTex", -700, 250)
         scol = self.color("_ScleraColor", (1, 1, 1, 1))
         sb = f("_ScleraBrightness", 1.0)
-        sclera_out = sclera.outputs[0] if sclera is not None else None
-        if sclera_out is not None:
-            _, _, _, sclera_out = N.mix(-400, 250, "MULTIPLY", 1.0, sclera_out,
-                                        tuple(c * sb for c in scol[:3]) + (1,), "_ScleraColor x _ScleraBrightness")
+        scol_b = tuple(min(1.0, c * sb) for c in scol[:3]) + (1,)
+        if sclera is not None:
+            _, _, _, sclera_out = N.mix(-400, 250, "MULTIPLY", 1.0, sclera.outputs[0], scol_b,
+                                        "_ScleraColor x _ScleraBrightness")
+        else:
+            # No _ScleraTex: Unity binds its default white texture, so the sclera is _ScleraColor.
+            sc_node = N.new("ShaderNodeRGB", -400, 250, "_ScleraColor (no _ScleraTex)")
+            sc_node.outputs[0].default_value = scol_b
+            sclera_out = sc_node.outputs[0]
+        # Sclera shadow: warm darkening towards the eye corners (_ScleraShadow*)
+        sh_r = f("_ScleraShadowRadius", 0.0)
+        if sh_r > 0 and "_ScleraShadowColor" in self.c:
+            shc = self.color("_ScleraShadowColor")
+            hard = min(0.95, max(0.0, f("_ScleraShadowHardness", 0.35)))
+            srm = N.new("ShaderNodeMapRange", -500, 50, "sclera shadow (_ScleraShadowRadius)")
+            try:
+                srm.interpolation_type = "SMOOTHSTEP"
+            except Exception:
+                pass
+            srm.inputs["From Min"].default_value = sh_r * (0.35 + 0.6 * hard)
+            srm.inputs["From Max"].default_value = sh_r
+            N.link(length.outputs["Value"], srm.inputs["Value"])
+            shm, _, _, sclera_out = N.mix(-250, 120, "MIX", 0.0, sclera_out, tuple(shc[:3]) + (1,),
+                                          "_ScleraShadowColor")
+            amt = N.math(-350, 0, "MULTIPLY", srm.outputs[0], 0.6, "shadow strength")
+            N.link(amt, shm.inputs[0])
         if sclera_out is not None:
             # red eyes (CryController red-eye / _EyeRednessWeight): tint the sclera from the rim inward
             rv = N.new("ShaderNodeValue", -700, -150, "Red eyes")
