@@ -28,6 +28,28 @@ The game ships two kinds of `.bytes` bundle, and both are supported:
 
 Select a level and its content bundle together to import both into one scene.
 
+## Raw player data (stripped type trees)
+
+The game's own data folder (`Life is Strange - Before the Storm_Data/`) holds player-build files rather than bundles: `globalgamemanagers`, `globalgamemanagers.assets`, `level0`, `sharedassets0.assets`, `resources.assets` and their `.resS` streams. Unity strips the type trees (field layouts) from these files, so the add-on ships its own database, `typetrees_2019_4.json.gz`:
+
+* 42 classes were harvested from the type trees embedded in the game's bundles (same game, same Unity 2019.4.36f1).
+* The remaining 34 come from the UnityPy 2019.4.36f1 database, which matched the harvested trees on all 42 overlapping classes.
+* All 2,249 objects in those files read back to exactly their stored size.
+
+Select any of these files and the files it references in the same folder are loaded automatically. `levelN` files are imported as scenes. MonoBehaviours in stripped files expose only their base fields (owner, script, name), because the game's script layouts aren't stored anywhere.
+
+`level0` (`StoryTellerEntry.unity`) is the game's boot scene: StoryTeller root, Steam, UI and cameras, plus the debug transform gizmo. The real levels and characters live in the `.bytes` bundles.
+
+**File › Import › Unity Assets – Extract Textures / Text / Report** works on bundles and player data alike. It writes:
+
+* every texture as PNG (HDR formats as `.hdr`)
+* every TextAsset (e.g. the Terms of Service and Privacy Policy in each language), named by the game's Resources paths when `globalgamemanagers` is loaded
+* `report.txt` with player settings, the build's scene list, files and dependencies, all shaders, every Resources path, and object counts
+
+It also runs without Blender:
+
+    python -m lis_unity_importer.extract globalgamemanagers -o out_folder
+
 ## What gets imported
 
 | Data | Details |

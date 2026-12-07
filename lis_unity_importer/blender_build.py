@@ -463,8 +463,11 @@ class Builder:
         return self.stats
 
     def _detect_scene(self):
+        import re
         for sf in self.env.files:
             if sf.name.startswith("BuildPlayer-") and not sf.name.endswith(".sharedAssets"):
+                return True
+            if re.fullmatch(r"level\d+", sf.name.split("/")[-1]):  # player build scene file
                 return True
         for o in self.env.objects():
             if o.type_name == "AssetBundle":

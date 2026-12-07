@@ -3,7 +3,7 @@
 import os
 
 import bpy
-from . import unity_bundle, texture_decode, blender_build
+from . import unity_bundle, texture_decode, blender_build, extract
 from bpy.props import (BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty,
                        CollectionProperty)
 from bpy_extras.io_utils import ImportHelper
@@ -23,7 +23,7 @@ class IMPORT_OT_lis_unity_bytes(bpy.types.Operator, ImportHelper):
     bl_options = {"REGISTER", "UNDO", "PRESET"}
 
     filename_ext = ".bytes"
-    filter_glob: StringProperty(default="*.bytes;*.unity3d;*.bundle;*.assets;*.ab;*.asset", options={"HIDDEN"})
+    filter_glob: StringProperty(default="*.bytes;*.unity3d;*.bundle;*.assets;*.ab;*.asset;level*;globalgamemanagers", options={"HIDDEN"})
     files: CollectionProperty(type=bpy.types.OperatorFileListElement, options={"HIDDEN", "SKIP_SAVE"})
     directory: StringProperty(subtype="DIR_PATH", options={"HIDDEN", "SKIP_SAVE"})
 
@@ -164,7 +164,7 @@ class IMPORT_OT_lis_unity_list(bpy.types.Operator, ImportHelper):
     bl_idname = "import_scene.lis_unity_list"
     bl_label = "List Unity Bundle Contents"
     filename_ext = ".bytes"
-    filter_glob: StringProperty(default="*.bytes;*.unity3d;*.bundle;*.assets;*.ab;*.asset", options={"HIDDEN"})
+    filter_glob: StringProperty(default="*.bytes;*.unity3d;*.bundle;*.assets;*.ab;*.asset;level*;globalgamemanagers", options={"HIDDEN"})
 
     def execute(self, context):
         env = unity_bundle.Environment()
@@ -193,6 +193,48 @@ class IMPORT_OT_lis_unity_list(bpy.types.Operator, ImportHelper):
         txt = bpy.data.texts.new(os.path.basename(self.filepath) + "_contents.txt")
         txt.write("\n".join(lines))
         self.report({"INFO"}, "Wrote %s (%d lines)" % (txt.name, len(lines)))
+        return {"FINISHED"}
+
+
+class IMPORT_OT_lis_unity_extract(bpy.types.Operator, ImportHelper):
+    """Extract textures (PNG/HDR), text assets and a game report from Unity bundles or player data
+    (globalgamemanagers, levelN, sharedassetsN.assets, resources.assets)"""
+    bl_idname = "import_scene.lis_unity_extract"
+    bl_label = "Extract Unity Assets"
+    filename_ext = ".assets"
+    filter_glob: StringProperty(default="*.bytes;*.unity3d;*.bundle;*.assets;*.ab;*.asset;level*;globalgamemanagers",
+                                options={"HIDDEN"})
+    files: CollectionProperty(type=bpy.types.OperatorFileListElement, options={"HIDDEN", "SKIP_SAVE"})
+    directory: StringProperty(subtype="DIR_PATH", options={"HIDDEN", "SKIP_SAVE"})
+    out_dir: StringProperty(name="Output Folder", subtype="DIR_PATH", default="",
+                            description="Empty: '<first file>_extracted' next to the file")
+    textures: BoolProperty(name="Textures", default=True)
+    text_assets: BoolProperty(name="Text Assets", default=True)
+    report_text: BoolProperty(name="Open Report in Text Editor", default=True)
+
+    def execute(self, context):
+        paths = [os.path.join(self.directory, f.name) for f in self.files if f.name] if self.files else []
+        paths = [p for p in (paths or [self.filepath]) if os.path.isfile(p)]
+        if not paths:
+            self.report({"ERROR"}, "No file selected")
+            return {"CANCELLED"}
+        env = unity_bundle.Environment()
+        for p in paths:
+            try:
+                env.load_path(p)
+            except Exception as e:
+                self.report({"ERROR"}, "%s: %s" % (os.path.basename(p), e))
+                return {"CANCELLED"}
+        out = bpy.path.abspath(self.out_dir) if self.out_dir else os.path.splitext(paths[0])[0] + "_extracted"
+        msgs = []
+        c = extract.extract(env, out, self.textures, self.text_assets, True, log=msgs.append)
+        if self.report_text:
+            t = bpy.data.texts.new(os.path.basename(paths[0]) + "_report.txt")
+            with open(os.path.join(out, "report.txt"), encoding="utf-8") as f:
+                t.write(f.read())
+        for m in msgs[:10]:
+            self.report({"WARNING"}, m)
+        self.report({"INFO"}, "Extracted %d textures, %d text assets to %s" % (c["textures"], c["text_assets"], out))
         return {"FINISHED"}
 
 
@@ -276,9 +318,11 @@ class IMPORT_OT_lis_select_target(bpy.types.Operator):
 def menu_func_import(self, context):
     self.layout.operator(IMPORT_OT_lis_unity_bytes.bl_idname, text="Unity AssetBundle - LiS:BtS Remastered (.bytes)")
     self.layout.operator(IMPORT_OT_lis_unity_list.bl_idname, text="Unity AssetBundle - List Contents (.bytes)")
+    self.layout.operator(IMPORT_OT_lis_unity_extract.bl_idname, text="Unity Assets - Extract Textures / Text / Report")
 
 
-classes = (LIS_GameState, IMPORT_OT_lis_unity_bytes, IMPORT_OT_lis_unity_list, VIEW3D_PT_lis_character,
+classes = (LIS_GameState, IMPORT_OT_lis_unity_bytes, IMPORT_OT_lis_unity_list, IMPORT_OT_lis_unity_extract,
+           VIEW3D_PT_lis_character,
            IMPORT_OT_lis_select_target)
 
 

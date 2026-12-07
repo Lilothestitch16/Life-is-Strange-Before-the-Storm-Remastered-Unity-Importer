@@ -356,6 +356,58 @@ def _parse_typetree_legacy(r, level=0):
     return n
 
 
+# --------------------------------------------------------------------------
+# Built-in type trees for files whose own type trees were stripped (player data:
+# level0, sharedassets0.assets, resources.assets, globalgamemanagers ...)
+# --------------------------------------------------------------------------
+
+_BUILTIN = {}
+
+
+def _builtin_db():
+    if not _BUILTIN:
+        import gzip
+        import json
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "typetrees_2019_4.json.gz")
+        try:
+            with gzip.open(path, "rt") as f:
+                data = json.load(f)
+            _BUILTIN["unity"] = data.get("unity", "")
+            _BUILTIN["classes"] = {int(k): v for k, v in data["classes"].items()}
+            _BUILTIN["trees"] = {}
+        except Exception:
+            _BUILTIN["classes"] = {}
+            _BUILTIN["trees"] = {}
+    return _BUILTIN
+
+
+def builtin_tree(class_id, unity_version):
+    """Type tree for class_id from the bundled 2019.4 database (None if unknown/incompatible)."""
+    if not unity_version.startswith("2019.4"):
+        return None
+    db = _builtin_db()
+    t = db["trees"].get(class_id)
+    if t is None:
+        flat = db["classes"].get(class_id)
+        if flat is None:
+            return None
+        stack = []
+        t = None
+        for level, typ, name, size, meta, tflags in flat:
+            n = TypeTreeNode()
+            n.level, n.type, n.name, n.byte_size, n.meta_flag, n.type_flags = level, typ, name, size, meta, tflags
+            n.index = 0
+            while stack and stack[-1].level >= level:
+                stack.pop()
+            if stack:
+                stack[-1].children.append(n)
+            else:
+                t = n
+            stack.append(n)
+        db["trees"][class_id] = t
+    return t
+
+
 _PRIM = {
     "SInt8": ("b", 1), "UInt8": ("B", 1), "char": ("B", 1), "bool": ("?", 1),
     "SInt16": ("h", 2), "short": ("h", 2), "UInt16": ("H", 2), "unsigned short": ("H", 2),
@@ -468,6 +520,12 @@ CLASS_NAMES = {
     104: "RenderSettings", 150: "PreloadData", 258: "LightProbes", 193: "Tree", 81: "AudioListener",
     82: "AudioSource", 83: "AudioClip", 54: "Rigidbody", 120: "LineRenderer", 96: "TrailRenderer",
     212: "SpriteRenderer", 218: "Terrain", 156: "TerrainData", 1001: "PrefabInstance", 124: "Behaviour",
+    5: "TimeManager", 11: "AudioManager", 13: "InputManager", 19: "Physics2DSettings",
+    30: "GraphicsSettings", 47: "QualitySettings", 50: "Rigidbody2D", 55: "PhysicsManager",
+    61: "BoxCollider2D", 72: "ComputeShader", 78: "TagManager", 94: "ScriptMapper",
+    116: "MonoManager", 126: "NavMeshProjectSettings", 128: "Font", 129: "PlayerSettings",
+    141: "BuildSettings", 147: "ResourceManager", 196: "NavMeshSettings",
+    300: "RuntimeInitializeOnLoadManager", 937362698: "VFXManager", 1403656975: "StreamingManager",
 }
 
 
@@ -476,6 +534,7 @@ class SerializedFile:
         self.name = name
         self.env = env
         self.container = container  # bundle that holds this file (for .resS)
+        self.uses_builtin_trees = False
         self.data = data
         r = Reader(data, 0, ">")
         meta_size = r.u32()
@@ -578,18 +637,35 @@ class SerializedFile:
 
     def type_tree_for(self, obj):
         if self.version >= 16:
-            t = self.types[obj.type_id]
+            t = self.types[obj.type_id] if 0 <= obj.type_id < len(self.types) else None
         else:
             t = next((t for t in self.types if t["class_id"] == obj.type_id), None)
-        return t["tree"] if t else None
+        tree = t["tree"] if t else None
+        if tree is None:
+            tree = builtin_tree(obj.class_id, self.unity_version)
+            if tree is not None:
+                self.uses_builtin_trees = True
+        return tree
 
     def read_object(self, obj):
         tree = self.type_tree_for(obj)
         if tree is None:
             raise RuntimeError(
-                "%s has no embedded type tree; stripped bundles are not supported" % self.name)
+                "%s: no type tree for class %s (%s) - file built with Unity %s" % (
+                    self.name, obj.class_id, obj.type_name, self.unity_version))
         r = Reader(self.data, obj.byte_start, self._endian())
+        if obj.class_id == 114 and not (self.types and self._has_tree(obj)):
+            # MonoBehaviour without its script layout: only the base fields can be read.
+            d = {}
+            for c in tree.children:
+                d[c.name] = read_typetree(c, r)
+            d["_script_fields_unavailable"] = True
+            return d
         return read_typetree(tree, r)
+
+    def _has_tree(self, obj):
+        t = self.types[obj.type_id] if self.version >= 16 and 0 <= obj.type_id < len(self.types) else None
+        return bool(t and t.get("tree") is not None)
 
     def _endian(self):
         # objects use the file's declared endianness (almost always little)
@@ -654,9 +730,13 @@ class Environment:
         self.log = []
 
     def load_path(self, path):
+        if os.path.basename(path).lower() in self.by_name:
+            return
         with open(path, "rb") as f:
             data = f.read()
-        self.search_dirs.append(os.path.dirname(path))
+        d = os.path.dirname(os.path.abspath(path))
+        if d not in self.search_dirs:
+            self.search_dirs.append(d)
         self.load_bytes(data, os.path.basename(path))
 
     def load_bytes(self, data, name):
@@ -671,9 +751,36 @@ class Environment:
                     sf = SerializedFile(nd, k, self, b)
                     self._add(sf)
         elif is_serialized_file(data):
-            self._add(SerializedFile(data, name, self, None))
+            if name.lower() in self.by_name:
+                return  # already loaded (e.g. auto-loaded as a dependency)
+            sf = SerializedFile(data, name, self, None)
+            self._add(sf)
+            self._load_siblings(sf)
         else:
             raise ValueError("%s is not a Unity bundle or serialized file" % name)
+
+    def _load_siblings(self, sf):
+        """Player data (level0, sharedassets0.assets ...): load referenced files from the same
+        folder (and its Resources/ subfolder for Unity's built-in resources)."""
+        for ext in sf.externals:
+            base = ext.replace("\\", "/").split("/")[-1]
+            if base.lower() in self.by_name:
+                continue
+            for d in list(self.search_dirs):
+                for cand in (os.path.join(d, base), os.path.join(d, "Resources", base)):
+                    if os.path.isfile(cand):
+                        try:
+                            with open(cand, "rb") as f:
+                                data = f.read()
+                            if is_serialized_file(data):
+                                self.log.append("auto-loaded %s" % base)
+                                self._add(SerializedFile(data, base, self, None))
+                                self._load_siblings(self.by_name[base.lower()])
+                        except Exception as e:
+                            self.log.append("could not load %s: %s" % (base, e))
+                        break
+                if base.lower() in self.by_name:
+                    break
 
     def _add(self, sf):
         self.files.append(sf)
