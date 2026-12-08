@@ -235,12 +235,14 @@ class BundleFile:
             self.files[name] = bytes(payload[off:off + sz])
 
     def _get_block(self, i):
-        b = self._block_cache.get(i)
+        b = self._block_cache.pop(i, None)
         if b is None:
             bu, bc, bf = self._blocks[i]
             co = self._block_coff[i]
             b = decompress(self._raw[co:co + bc], bu, bf & 0x3F)
-            self._block_cache[i] = b
+            if len(self._block_cache) >= 256:  # bounded LRU: big scenes would otherwise fill RAM
+                self._block_cache.pop(next(iter(self._block_cache)))
+        self._block_cache[i] = b
         return b
 
     def read_range(self, off, size):
@@ -498,10 +500,13 @@ class ObjectInfo:
     def __init__(self):
         self._cache = None
 
-    def read(self):
-        if self._cache is None:
-            self._cache = self.file.read_object(self)
-        return self._cache
+    def read(self, cache=True):
+        if self._cache is not None:
+            return self._cache
+        d = self.file.read_object(self)
+        if cache:
+            self._cache = d
+        return d
 
     @property
     def type_name(self):

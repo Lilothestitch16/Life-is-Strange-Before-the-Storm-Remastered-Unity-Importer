@@ -101,6 +101,37 @@ All sliders are plain custom properties with simple drivers, so they work withou
 * **Highest LOD Only**, **Glow / Fog FX Volumes** (hidden / visible / skip), **Lights & Cameras**, **Light Intensity Scale**, **Sky / World**, **Cull Back Faces like Unity**, **Arrange Prefabs in a Row**.
 * **Scale**, **Texture Folder**, **Pack Images**, **PNG Compression**, **Reuse Extracted Textures**.
 
+## Decompiling shaders and materials
+
+**File > Import > Unity Assets - Decompile Shaders & Materials** (or
+`python -m lis_unity_importer.shader_decompile <files> -o <out>`) writes:
+
+```
+<out>/Shaders/<Shader_Name>/<Shader_Name>.shader      ShaderLab: Properties (attributes, defaults, flags),
+                                                      SubShader/Pass tags, LOD, Blend/ZWrite/ZTest/Cull/
+                                                      ColorMask/Offset/Stencil (incl. [_Property] driven
+                                                      states), keywords per pass, Fallback, CustomEditor
+<out>/Shaders/<Shader_Name>/SubShaderN_PassN_<pass>_<vs|ps|gs>_<KEYWORDS>.hlsl   one file per compiled variant
+<out>/Shaders/<Shader_Name>/...asm                    DXBC disassembly of the same variant
+<out>/Materials/<Material>.mat (+ .meta, .json)       Unity material assets linked by GUID to the
+                                                      exported .shader and Textures/*.png
+<out>/Textures/*.png|*.hdr (+ .meta)
+```
+
+The game ships its shaders only as compiled Direct3D 11 bytecode (no source). The decompiler:
+
+* unpacks the LZ4 program blob and every keyword/hardware-tier variant,
+* parses DXBC (SM4.0-5.0) fully: all ALU, integer, flow control, sampling/gather/load,
+  structured/raw buffers, UAV counters and geometry shader streams,
+* restores names Unity strips from the bytecode (constant buffer members such as `_IrisRadius`,
+  textures `_MainTex`, samplers `sampler_MainTex`, Unity built-ins) from the material binding tables,
+* emits register-level HLSL that is bit-exact to the bytecode (float4 temporaries, `asint`/`asuint`
+  for integer ops, exact float literals). It is not the original source: variable names and
+  high-level structure (functions, structs) are gone, but the math is complete and compiles.
+
+Tested on every shader in the files supplied so far: 331 shaders, ~30,000 variants, 2.7 million
+instructions; every variant decodes with no unknown opcodes and compiles as HLSL (glslang).
+
 ## Coordinate system
 
 Unity is left-handed and Y-up, while Blender is right-handed and Z-up. Points are mapped

@@ -238,6 +238,51 @@ class IMPORT_OT_lis_unity_extract(bpy.types.Operator, ImportHelper):
         return {"FINISHED"}
 
 
+class IMPORT_OT_lis_unity_decompile(bpy.types.Operator, ImportHelper):
+    """Decompile shaders (ShaderLab + HLSL + DXBC assembly for every variant) and materials
+    (Unity .mat/.meta + JSON, linked to exported textures) from Unity bundles or player data"""
+    bl_idname = "import_scene.lis_unity_decompile"
+    bl_label = "Decompile Shaders & Materials"
+    filename_ext = ".bytes"
+    filter_glob: StringProperty(default="*.bytes;*.unity3d;*.bundle;*.assets;*.ab;*.asset;level*;globalgamemanagers",
+                                options={"HIDDEN"})
+    files: CollectionProperty(type=bpy.types.OperatorFileListElement, options={"HIDDEN", "SKIP_SAVE"})
+    directory: StringProperty(subtype="DIR_PATH", options={"HIDDEN", "SKIP_SAVE"})
+    out_dir: StringProperty(name="Output Folder", subtype="DIR_PATH", default="",
+                            description="Empty: '<first file>_decompiled' next to the file")
+    shaders: BoolProperty(name="Shaders", default=True)
+    materials: BoolProperty(name="Materials", default=True)
+    textures: BoolProperty(name="Textures", default=True,
+                           description="Export textures too so the .mat files link to them")
+    write_asm: BoolProperty(name="DXBC Assembly", default=True, description="Write a .asm next to each .hlsl")
+    max_variants: IntProperty(name="Max Variants", default=0, min=0,
+                              description="Per pass and stage; 0 = every compiled keyword variant")
+
+    def execute(self, context):
+        from . import shader_decompile
+        paths = [os.path.join(self.directory, f.name) for f in self.files if f.name] if self.files else []
+        paths = [p for p in (paths or [self.filepath]) if os.path.isfile(p)]
+        if not paths:
+            self.report({"ERROR"}, "No file selected")
+            return {"CANCELLED"}
+        env = unity_bundle.Environment()
+        for p in paths:
+            try:
+                env.load_path(p)
+            except Exception as e:
+                self.report({"ERROR"}, "%s: %s" % (os.path.basename(p), e))
+                return {"CANCELLED"}
+        out = bpy.path.abspath(self.out_dir) if self.out_dir else os.path.splitext(paths[0])[0] + "_decompiled"
+        msgs = []
+        st = shader_decompile.decompile_environment(env, out, self.shaders, self.materials, self.textures,
+                                                    self.max_variants, self.write_asm, log=msgs.append)
+        for m in msgs[:10]:
+            self.report({"WARNING"}, m)
+        self.report({"INFO"}, "Decompiled %d shaders (%d variants), %d materials, %d textures to %s" % (
+            st["shaders"], st["variants"], st["materials"], st["textures"], out))
+        return {"FINISHED"}
+
+
 # --------------------------------------------------------------------------
 # Character panel (game states / crying / blink / eyes)
 # --------------------------------------------------------------------------
@@ -319,9 +364,10 @@ def menu_func_import(self, context):
     self.layout.operator(IMPORT_OT_lis_unity_bytes.bl_idname, text="Unity AssetBundle - LiS:BtS Remastered (.bytes)")
     self.layout.operator(IMPORT_OT_lis_unity_list.bl_idname, text="Unity AssetBundle - List Contents (.bytes)")
     self.layout.operator(IMPORT_OT_lis_unity_extract.bl_idname, text="Unity Assets - Extract Textures / Text / Report")
+    self.layout.operator(IMPORT_OT_lis_unity_decompile.bl_idname, text="Unity Assets - Decompile Shaders & Materials")
 
 
-classes = (LIS_GameState, IMPORT_OT_lis_unity_bytes, IMPORT_OT_lis_unity_list, IMPORT_OT_lis_unity_extract,
+classes = (LIS_GameState, IMPORT_OT_lis_unity_bytes, IMPORT_OT_lis_unity_list, IMPORT_OT_lis_unity_extract, IMPORT_OT_lis_unity_decompile,
            VIEW3D_PT_lis_character,
            IMPORT_OT_lis_select_target)
 
